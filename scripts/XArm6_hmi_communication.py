@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """xArm 6 HMI control, to run on the controller (UFactory Studio).
 
-Reads the HMI button registers on the xArm 6 controller. START moves to
-the start waypoint above PICK_POSE, then repeats pick and place in a
-loop: open, down to PICK_POSE, grasp, lift, move above the place, lower,
-release, and go back. The HMI PAUSE tag pauses / resumes the arm, the
-RESET tag stops it. GRIPPER OPEN / CLOSE work while the loop is not
-running. Same register map as maddy_robot_control.py.
+Reads the HMI button registers on the xArm 6 controller. START goes to
+the start waypoint above PICK_POSE, opens the gripper and goes down to
+PICK_POSE, then repeats pick and place in a loop: grasp, lift, move
+above the place, lower, release, and go back to PICK_POSE. The HMI
+PAUSE tag pauses / resumes the arm, the RESET tag stops it. GRIPPER
+OPEN / CLOSE work only while the arm is not moving. Same register map
+as maddy_robot_control.py.
 
 Buttons:
     - START: not running -> go to the start waypoint and loop. Moving or
@@ -16,6 +17,8 @@ Buttons:
       -> nothing.
     - PAUSE / RESUME (rb_pause): moving -> pause. Paused -> resume.
       Stopped -> continue the stopped cycle. Not running -> nothing.
+    - GRIPPER OPEN / CLOSE: stopped, paused or not running -> move the
+      gripper. Moving -> nothing.
 
 Inputs:
     - Holding registers 256-260 on the xArm 6 controller, written by the
@@ -58,7 +61,7 @@ LIFT_MM = 100  # TODO lift above PICK_POSE before transit [mm], 0-300
 PLACE_ABOVE_POSE = [150, 200, 390, 180.0, 0.0, 0.0]  # TODO above place
 LOWER_MM = 100  # TODO lower from PLACE_ABOVE_POSE to release [mm], 0-300
 
-LINEAR_SPEED_MM_S = 100           # TODO tool speed [mm/s], 1-1000
+LINEAR_SPEED_MM_S = 200           # TODO tool speed [mm/s], 1-1000
 LINEAR_ACCELERATION_MM_S2 = 2000  # TODO tool accel [mm/s^2], 1-50000
 
 # ---- 3. Gripper ----
@@ -134,8 +137,10 @@ def set_gripper(arm, position, label, wait):
     """Move the gripper; after an HMI STOP, redo it on PAUSE."""
     while True:
         print_message("{}: gripper to {}".format(label, position))
+        # wait_motion=False: move_to has already waited for the arm.
         code = arm.set_gripper_position(
-            position, wait=wait, speed=GRIPPER_SPEED, auto_enable=True
+            position, wait=wait, speed=GRIPPER_SPEED, auto_enable=True,
+            wait_motion=False
         )
         if code == 0:
             return True
@@ -144,6 +149,21 @@ def set_gripper(arm, position, label, wait):
             return False
         if not wait_while_stopped(label):
             return False
+
+
+def hmi_gripper(arm, position, label, button_index):
+    """HMI gripper button: send the gripper command, do not wait."""
+    print_message("{}: gripper to {}".format(label, position))
+    # Internal SDK call: the public set_gripper_position waits while the
+    # arm is paused, which would block this button loop.
+    code = arm._arm._set_modbus_gripper_position(
+        position, wait=False, speed=GRIPPER_SPEED, auto_enable=True,
+        wait_motion=False
+    )
+    if code == 0:
+        arm.write_single_holding_register(REPLY_REGISTER, button_index + 1)
+    else:
+        print_message("{}: gripper failed, code={}".format(label, code))
 
 
 def move_to(arm, pose, label):
@@ -167,12 +187,17 @@ def move_to(arm, pose, label):
             return False
 
 
-def pick_and_place(arm):
-    """One cycle from PICK_ABOVE_POSE back to PICK_POSE."""
+def go_to_start(arm):
+    """Start waypoint above PICK_POSE, open, down to PICK_POSE."""
+    if not move_to(arm, PICK_ABOVE_POSE, "start waypoint"):
+        return False
     if not set_gripper(arm, GRIPPER_OPEN_POSITION, "open", wait=True):
         return False
-    if not move_to(arm, PICK_POSE, "pick"):
-        return False
+    return move_to(arm, PICK_POSE, "pick")
+
+
+def pick_and_place(arm):
+    """One cycle from PICK_POSE (gripper open) back to PICK_POSE."""
     if not set_gripper(arm, GRIPPER_CLOSED_POSITION, "grasp", wait=True):
         return False
     if not move_to(arm, PICK_ABOVE_POSE, "lift"):
@@ -191,10 +216,10 @@ def pick_and_place(arm):
 
 
 def run_loop(arm):
-    """Go to the start waypoint, then repeat pick and place until a cycle
-    fails or START restarts the loop after a STOP."""
+    """Go to the start, then repeat pick and place until a cycle fails or
+    START restarts the loop after a STOP."""
     arm.write_single_holding_register(STATUS_REGISTER, RUNNING)
-    loop_ok = move_to(arm, PICK_ABOVE_POSE, "start waypoint")
+    loop_ok = go_to_start(arm)
 
     cycle_count = 0
     while loop_ok:
@@ -323,18 +348,17 @@ def main():
 
         running = loop_thread is not None and loop_thread.is_alive()
         stopped = running and hmi_stopped.is_set()
-        moving_or_paused = running and not stopped
-        # Gripper commands block while paused, so only when not running.
-        idle = not running and arm.state != 3
+        paused = running and not stopped and arm.state == 3
+        moving = running and not stopped and not paused
 
         # One button per read.
         if was_pressed(values, previous_values, START):
-            if moving_or_paused:
+            if moving or paused:
                 print_message("START: already running, ignored.")
             else:
                 loop_thread = start_loop(arm, loop_thread)
         elif was_pressed(values, previous_values, STOP):
-            if moving_or_paused:
+            if moving or paused:
                 stop_arm(arm)
             else:
                 print_message("STOP: not moving, ignored.")
@@ -343,16 +367,18 @@ def main():
                 pause_or_resume(arm)
             else:
                 print_message("PAUSE: not running, ignored.")
-        elif idle and was_pressed(values, previous_values, GRIPPER_OPEN):
-            if set_gripper(arm, GRIPPER_OPEN_POSITION, "GRIPPER OPEN",
-                           wait=False):
-                arm.write_single_holding_register(REPLY_REGISTER,
-                                                  GRIPPER_OPEN + 1)
-        elif idle and was_pressed(values, previous_values, GRIPPER_CLOSE):
-            if set_gripper(arm, GRIPPER_CLOSED_POSITION, "GRIPPER CLOSE",
-                           wait=False):
-                arm.write_single_holding_register(REPLY_REGISTER,
-                                                  GRIPPER_CLOSE + 1)
+        elif was_pressed(values, previous_values, GRIPPER_OPEN):
+            if moving:
+                print_message("GRIPPER OPEN: robot moving, ignored.")
+            else:
+                hmi_gripper(arm, GRIPPER_OPEN_POSITION, "GRIPPER OPEN",
+                            GRIPPER_OPEN)
+        elif was_pressed(values, previous_values, GRIPPER_CLOSE):
+            if moving:
+                print_message("GRIPPER CLOSE: robot moving, ignored.")
+            else:
+                hmi_gripper(arm, GRIPPER_CLOSED_POSITION, "GRIPPER CLOSE",
+                            GRIPPER_CLOSE)
 
         previous_values = values
         time.sleep(REGISTER_READ_INTERVAL_S)
