@@ -4,33 +4,38 @@
 Reads the HMI button registers on the xArm 6 controller. START goes to
 the start waypoint above PICK_POSE, opens the gripper and goes down to
 PICK_POSE, then repeats pick and place in a loop: grasp, lift, move
-above the place, lower, release, and go back to PICK_POSE. The HMI
-PAUSE tag pauses / resumes the arm, the RESET tag stops it. GRIPPER
-OPEN / CLOSE work only while the arm is not moving. Same register map
-as maddy_robot_control.py.
+above PLACE_POSE, lower to it, release, and go back to PICK_POSE. The
+needle size buttons set how far it lifts and lowers (XSMALL to LARGE).
+The HMI PAUSE tag pauses / resumes the arm, the RESET tag stops it.
+GRIPPER OPEN / CLOSE work only while the arm is not moving. Same
+register map as maddy_robot_control.py.
 
 Buttons:
-    - START: not running -> go to the start waypoint and loop. Moving or
-      paused -> nothing. Stopped -> drop the stopped cycle, go to the
-      start waypoint and loop again.
+    - START: not running -> go to the start waypoint and loop, with the
+      selected size. Moving or paused -> nothing. Stopped -> drop the
+      stopped cycle, go to the start waypoint and loop again.
     - STOP (rb_reset): moving or paused -> stop. Stopped or not running
       -> nothing.
     - PAUSE / RESUME (rb_pause): moving -> pause. Paused -> resume.
-      Stopped -> continue the stopped cycle. Not running -> nothing.
+      Stopped -> continue the stopped cycle, or nothing if the size was
+      changed (press START). Not running -> nothing.
     - GRIPPER OPEN / CLOSE: stopped, paused or not running -> move the
       gripper. Moving -> nothing.
+    - XSMALL / SMALL / MEDIUM / LARGE: stopped or not running -> select
+      the size; START then runs it from the start waypoint. Moving or
+      paused -> nothing.
 
 Inputs:
-    - Holding registers 256-260 on the xArm 6 controller, written by the
+    - Holding registers 256-264 on the xArm 6 controller, written by the
       HMI (192.168.1.10, Modbus TCP master): 256 START, 257 PAUSE
       (rb_pause, used as PAUSE / RESUME), 258 RESET (rb_reset, used as
-      STOP), 259 GRIPPER OPEN, 260 GRIPPER CLOSE. 261-264 (sizes) are
-      only logged.
-    - PICK_POSE, LIFT_MM, PLACE_ABOVE_POSE, LOWER_MM (User Settings).
+      STOP), 259 GRIPPER OPEN, 260 GRIPPER CLOSE, 261 SMALL, 262 XSMALL,
+      263 MEDIUM, 264 LARGE.
+    - PICK_POSE, PLACE_POSE and the lift of each size (User Settings).
 
 Outputs:
     - Arm moves and gripper commands.
-    - Reply register 270: button number (1-5) after handling it, 10 if a
+    - Reply register 270: button number (1-9) after handling it, 10 if a
       pick and place failed.
     - Status register 271: 1 (RUNNING) during the loop, 2 after STOP or
       PAUSE, else 0.
@@ -57,35 +62,36 @@ ROBOT_IP = "192.168.1.200"  # TODO xArm 6 IP; HMI Robot node must point here
 # Poses [x, y, z, roll, pitch, yaw] in mm and deg, robot base frame. Jog
 # the arm in Studio and copy the values.
 PICK_POSE = [330, 0, 290, 180.0, 0.0, 0.0]  # TODO initial pose and grasp
-LIFT_MM = 100  # TODO lift above PICK_POSE before transit [mm], 0-300
-PLACE_ABOVE_POSE = [150, 200, 390, 180.0, 0.0, 0.0]  # TODO above place
-LOWER_MM = 100  # TODO lower from PLACE_ABOVE_POSE to release [mm], 0-300
+PLACE_POSE = [150, 200, 290, 180.0, 0.0, 0.0]  # TODO release pose
 
 LINEAR_SPEED_MM_S = 200           # TODO tool speed [mm/s], 1-1000
 LINEAR_ACCELERATION_MM_S2 = 2000  # TODO tool accel [mm/s^2], 1-50000
 
-# ---- 3. Gripper ----
+# ---- 3. Needle sizes (HMI buttons 261-264) ----
+# Lift above PICK_POSE, and lower to PLACE_POSE, for each size.
+XSMALL_LIFT_MM = 50   # TODO XSMALL lift and lower [mm], 0-300
+SMALL_LIFT_MM = 100   # TODO SMALL lift and lower [mm], 0-300
+MEDIUM_LIFT_MM = 150  # TODO MEDIUM lift and lower [mm], 0-300
+LARGE_LIFT_MM = 200   # TODO LARGE lift and lower [mm], 0-300
+# Size used until a size button is pressed.
+DEFAULT_SIZE = 5  # TODO 5 SMALL, 6 XSMALL, 7 MEDIUM, 8 LARGE
+
+# ---- 4. Gripper ----
 GRIPPER_OPEN_POSITION = 400  # TODO device units, -10 (tight) to 850 (open)
 GRIPPER_CLOSED_POSITION = 0  # TODO device units, -10 to 850
 GRIPPER_SPEED = 4000         # TODO device units, 0 to 5000
 GRIPPER_MASS_KG = 0.82                  # TODO tool payload [kg]
 GRIPPER_CENTER_OF_MASS_MM = [0, 0, 48]  # TODO payload CoM [mm], tool frame
 
-# ---- 4. HMI registers (must match the HMI, see maddy_robot_control.py) --
+# ---- 5. HMI registers (must match the HMI, see maddy_robot_control.py) --
 FIRST_BUTTON_REGISTER = 256  # TODO START button; buttons are 256-264
 BUTTON_COUNT = 9             # TODO START, PAUSE, RESET, OPEN, CLOSE, sizes
 REPLY_REGISTER = 270         # TODO last handled button, read by the HMI
 STATUS_REGISTER = 271        # TODO 0 IDLE 1 RUNNING 2 PAUSED 3 GOING HOME
 
-# ---- 5. Timing ----
+# ---- 6. Timing ----
 REGISTER_READ_INTERVAL_S = 0.05  # TODO button poll period [s], 0.05-0.2
 # -------------------- End User Settings --------------------
-
-# Derived poses: same x, y and orientation, only z shifted.
-PICK_ABOVE_POSE = list(PICK_POSE)  # also the start waypoint
-PICK_ABOVE_POSE[2] = PICK_POSE[2] + LIFT_MM
-PLACE_POSE = list(PLACE_ABOVE_POSE)
-PLACE_POSE[2] = PLACE_ABOVE_POSE[2] - LOWER_MM
 
 # Place of each button in the list read from FIRST_BUTTON_REGISTER.
 START = 0          # register 256, HMI tag rb_start
@@ -93,6 +99,16 @@ PAUSE_RESUME = 1   # register 257, HMI tag rb_pause
 STOP = 2           # register 258, HMI tag rb_reset
 GRIPPER_OPEN = 3   # register 259
 GRIPPER_CLOSE = 4  # register 260
+SMALL = 5          # register 261, HMI tag rb_pegsmall
+XSMALL = 6         # register 262, HMI tag rb_pegxsmall
+MEDIUM = 7         # register 263, HMI tag rb_pegmedium
+LARGE = 8          # register 264, HMI tag rb_peglarge
+
+# Name and lift of each size button.
+SIZE_NAMES = {XSMALL: "XSMALL", SMALL: "SMALL", MEDIUM: "MEDIUM",
+              LARGE: "LARGE"}
+SIZE_LIFTS_MM = {XSMALL: XSMALL_LIFT_MM, SMALL: SMALL_LIFT_MM,
+                 MEDIUM: MEDIUM_LIFT_MM, LARGE: LARGE_LIFT_MM}
 
 # Values of STATUS_REGISTER and REPLY_REGISTER.
 IDLE = 0
@@ -119,6 +135,14 @@ def print_message(message):
 def was_pressed(values, previous_values, button_index):
     """True if the button went from 0 to non-zero since the last read."""
     return values[button_index] != 0 and previous_values[button_index] == 0
+
+
+def pressed_size(values, previous_values):
+    """Size button pressed since the last read, None if none."""
+    for button in SIZE_NAMES:
+        if was_pressed(values, previous_values, button):
+            return button
+    return None
 
 
 def wait_while_stopped(label):
@@ -187,43 +211,48 @@ def move_to(arm, pose, label):
             return False
 
 
-def go_to_start(arm):
+def go_to_start(arm, pick_above_pose):
     """Start waypoint above PICK_POSE, open, down to PICK_POSE."""
-    if not move_to(arm, PICK_ABOVE_POSE, "start waypoint"):
+    if not move_to(arm, pick_above_pose, "start waypoint"):
         return False
     if not set_gripper(arm, GRIPPER_OPEN_POSITION, "open", wait=True):
         return False
     return move_to(arm, PICK_POSE, "pick")
 
 
-def pick_and_place(arm):
+def pick_and_place(arm, pick_above_pose, place_above_pose):
     """One cycle from PICK_POSE (gripper open) back to PICK_POSE."""
     if not set_gripper(arm, GRIPPER_CLOSED_POSITION, "grasp", wait=True):
         return False
-    if not move_to(arm, PICK_ABOVE_POSE, "lift"):
+    if not move_to(arm, pick_above_pose, "lift"):
         return False
-    if not move_to(arm, PLACE_ABOVE_POSE, "above place"):
+    if not move_to(arm, place_above_pose, "above place"):
         return False
     if not move_to(arm, PLACE_POSE, "place"):
         return False
     if not set_gripper(arm, GRIPPER_OPEN_POSITION, "release", wait=True):
         return False
-    if not move_to(arm, PLACE_ABOVE_POSE, "retreat"):
+    if not move_to(arm, place_above_pose, "retreat"):
         return False
-    if not move_to(arm, PICK_ABOVE_POSE, "back above pick"):
+    if not move_to(arm, pick_above_pose, "back above pick"):
         return False
     return move_to(arm, PICK_POSE, "back to pick")
 
 
-def run_loop(arm):
-    """Go to the start, then repeat pick and place until a cycle fails or
-    START restarts the loop after a STOP."""
+def run_loop(arm, lift_mm):
+    """Go to the start, then loop pick and place lifting lift_mm [mm]."""
+    # Same x, y and orientation, only z raised.
+    pick_above_pose = list(PICK_POSE)  # also the start waypoint
+    pick_above_pose[2] = PICK_POSE[2] + lift_mm
+    place_above_pose = list(PLACE_POSE)
+    place_above_pose[2] = PLACE_POSE[2] + lift_mm
+
     arm.write_single_holding_register(STATUS_REGISTER, RUNNING)
-    loop_ok = go_to_start(arm)
+    loop_ok = go_to_start(arm, pick_above_pose)
 
     cycle_count = 0
     while loop_ok:
-        loop_ok = pick_and_place(arm)
+        loop_ok = pick_and_place(arm, pick_above_pose, place_above_pose)
         if loop_ok:
             cycle_count += 1
             print_message("START: cycle {} done.".format(cycle_count))
@@ -238,8 +267,8 @@ def run_loop(arm):
     arm.write_single_holding_register(STATUS_REGISTER, IDLE)
 
 
-def start_loop(arm, old_loop_thread):
-    """HMI rb_start: drop a stopped loop, re-enable, start a new loop."""
+def start_loop(arm, old_loop_thread, size):
+    """HMI rb_start: drop a stopped loop, re-enable, loop with size."""
     if old_loop_thread is not None and old_loop_thread.is_alive():
         cancel_loop.set()
         old_loop_thread.join()  # it leaves wait_while_stopped
@@ -250,9 +279,11 @@ def start_loop(arm, old_loop_thread):
     arm.set_state(0)  # ready to move, also after a STOP
     time.sleep(1)  # settle before the first move, as at startup
     arm.write_single_holding_register(REPLY_REGISTER, START + 1)
-    print_message("START: going to the start waypoint, then looping.")
+    lift_mm = SIZE_LIFTS_MM[size]
+    print_message("START: {}, lift {} mm. Going to the start waypoint, "
+                  "then looping.".format(SIZE_NAMES[size], lift_mm))
 
-    loop_thread = threading.Thread(target=run_loop, args=(arm,),
+    loop_thread = threading.Thread(target=run_loop, args=(arm, lift_mm),
                                    daemon=True)
     loop_thread.start()
     return loop_thread
@@ -332,6 +363,8 @@ def main():
     print_message("Ready. Waiting for HMI buttons.")
 
     loop_thread = None
+    selected_size = DEFAULT_SIZE  # set by the size buttons
+    loop_size = DEFAULT_SIZE      # size the current loop runs
     previous_values = [0] * BUTTON_COUNT
     while arm.connected:
         # code 129-144 = Modbus exception (code - 128).
@@ -350,23 +383,28 @@ def main():
         stopped = running and hmi_stopped.is_set()
         paused = running and not stopped and arm.state == 3
         moving = running and not stopped and not paused
+        size = pressed_size(values, previous_values)
 
         # One button per read.
         if was_pressed(values, previous_values, START):
             if moving or paused:
                 print_message("START: already running, ignored.")
             else:
-                loop_thread = start_loop(arm, loop_thread)
+                loop_size = selected_size
+                loop_thread = start_loop(arm, loop_thread, loop_size)
         elif was_pressed(values, previous_values, STOP):
             if moving or paused:
                 stop_arm(arm)
             else:
                 print_message("STOP: not moving, ignored.")
         elif was_pressed(values, previous_values, PAUSE_RESUME):
-            if running:
-                pause_or_resume(arm)
-            else:
+            if not running:
                 print_message("PAUSE: not running, ignored.")
+            elif stopped and selected_size != loop_size:
+                print_message("PAUSE: size changed to {}, press START."
+                              .format(SIZE_NAMES[selected_size]))
+            else:
+                pause_or_resume(arm)
         elif was_pressed(values, previous_values, GRIPPER_OPEN):
             if moving:
                 print_message("GRIPPER OPEN: robot moving, ignored.")
@@ -379,6 +417,15 @@ def main():
             else:
                 hmi_gripper(arm, GRIPPER_CLOSED_POSITION, "GRIPPER CLOSE",
                             GRIPPER_CLOSE)
+        elif size is not None:
+            if moving or paused:
+                print_message("{}: robot not stopped, ignored."
+                              .format(SIZE_NAMES[size]))
+            else:
+                selected_size = size
+                arm.write_single_holding_register(REPLY_REGISTER, size + 1)
+                print_message("{}: selected, lift {} mm. Press START."
+                              .format(SIZE_NAMES[size], SIZE_LIFTS_MM[size]))
 
         previous_values = values
         time.sleep(REGISTER_READ_INTERVAL_S)
