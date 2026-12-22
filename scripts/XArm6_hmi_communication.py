@@ -1,5 +1,17 @@
 #!/usr/bin/env python3
-"""xArm 6 HMI control, to run on the controller (UFactory Studio).
+"""xArm 6 HMI control for UFACTORY Studio. Status and application STOP revision.
+
+This is a copy of the full motion application. Running main() enables the
+arm and can execute motion from HMI commands. It is not a lamp-only test.
+Verify the original setup, motion parameters, stop logic and safeguarding
+before use. A lost HMI connection does not stop the robot. This revision
+updates the status publisher, gives STOP priority, checks command return
+codes for STOP and PAUSE/RESUME, and prevents the cycle from deliberately
+issuing its next command while a STOP request is pending. These software
+checks do not provide safety-rated stopping or verified standstill.
+Verify the machine, controller firmware and installed SDK before use.
+The controller SDK must provide write_multiple_holding_registers(addr, regs).
+See the companion MAPware template for the HMI display logic and setup.
 
 Reads the HMI button registers on the xArm 6 controller. START goes to
 the start waypoint above PICK_POSE, opens the gripper and goes down to
@@ -7,15 +19,18 @@ PICK_POSE, then repeats pick and place in a loop: grasp, lift, move
 above PLACE_POSE, lower to it, release, and go back to PICK_POSE. The
 needle size buttons set how far it lifts and lowers (XSMALL to LARGE).
 The HMI PAUSE tag pauses / resumes the arm, the RESET tag stops it.
-GRIPPER OPEN / CLOSE work only while the arm is not moving. Same
-register map as maddy_robot_control.py.
+GRIPPER OPEN / CLOSE work only while the arm is not moving. Registers
+272-274 drive the HMI lights. Same register map as
+maddy_robot_control.py, plus the error register 274.
 
 Buttons:
     - START: not running -> go to the start waypoint and loop, with the
       selected size. Moving or paused -> nothing. Stopped -> drop the
       stopped cycle, go to the start waypoint and loop again.
-    - STOP (rb_reset): moving or paused -> stop. Stopped or not running
-      -> nothing.
+    - STOP (rb_reset): request controller STOP, even when idle. While
+      held, it takes priority over all other buttons and is retried if
+      controller STOP feedback has not arrived. Other HMI commands are
+      blocked while a STOP request is awaiting confirmation.
     - PAUSE / RESUME (rb_pause): moving -> pause. Paused -> resume.
       Stopped -> continue the stopped cycle, or nothing if the size was
       changed (press START). Not running -> nothing.
@@ -24,6 +39,14 @@ Buttons:
     - XSMALL / SMALL / MEDIUM / LARGE: stopped or not running -> select
       the size; START then runs it from the start waypoint. Moving or
       paused -> nothing.
+
+HMI lights (MAPware template):
+    - With the companion MAPware logic, the default display tracks the cycle.
+    - Solid green: active cycle. Flashing green: paused cycle.
+    - Flashing red: idle, STOP, or no fresh heartbeat while Modbus responds.
+    - Solid red: communication unavailable, fresh robot error or invalid state.
+    - An HMI STOP leaves this Python loop running. A process suspended by
+      the OS cannot report PAUSE. A heartbeat does not prove actual motion.
 
 Inputs:
     - Holding registers 256-264 on the xArm 6 controller, written by the
@@ -37,15 +60,21 @@ Outputs:
     - Arm moves and gripper commands.
     - Reply register 270: button number (1-9) after handling it, 10 if a
       pick and place failed.
-    - Status register 271: 1 (RUNNING) during the loop, 2 after STOP or
-      PAUSE, else 0.
+    - Status register 271: 1 (RUNNING) during the loop, 2 after an
+      accepted STOP or PAUSE command, else 0. Actual lamp states use
+      controller feedback in register 273.
+    - Heartbeat register 272: counter 0-32767, then 0. Advance after a
+      successful publish. On write errors, retry a full update on the next poll.
+    - Light register 273: 1 cycle active, 2 stopped/idle, 3 paused,
+      0 unknown state or unconfirmed STOP request.
+    - Error register 274: robot error code, 0 if none.
     - Button register values printed in the Studio log when they change.
 
 
-Note: Upload this on XArm controller and execute it.
+Use the same controller project and register map as the original application.
 
 Depends on:
-    - none
+    - UFACTORY xArm Python SDK (xarm.wrapper.XArmAPI)
 """
 
 import threading
@@ -87,7 +116,10 @@ GRIPPER_CENTER_OF_MASS_MM = [0, 0, 48]  # TODO payload CoM [mm], tool frame
 FIRST_BUTTON_REGISTER = 256  # TODO START button; buttons are 256-264
 BUTTON_COUNT = 9             # TODO START, PAUSE, RESET, OPEN, CLOSE, sizes
 REPLY_REGISTER = 270         # TODO last handled button, read by the HMI
-STATUS_REGISTER = 271        # TODO 0 IDLE 1 RUNNING 2 PAUSED 3 GOING HOME
+STATUS_REGISTER = 271        # 0 idle, 1 running, 2 paused OR stopped
+HEARTBEAT_REGISTER = 272     # counter for a successfully written panel block
+LIGHT_REGISTER = 273         # cycle indication, read by the HMI
+ERROR_REGISTER = 274         # robot error code, read by the HMI
 
 # ---- 6. Timing ----
 REGISTER_READ_INTERVAL_S = 0.05  # TODO button poll period [s], 0.05-0.2
@@ -116,7 +148,13 @@ RUNNING = 1
 PAUSED = 2
 REPLY_ERROR = 10
 
-# Set by STOP, cleared by PAUSE / RESUME or START. The loop waits on it.
+# Values of LIGHT_REGISTER. See the accompanying HMI template.
+LIGHT_UNKNOWN = 0  # unexpected state or unconfirmed STOP request
+LIGHT_MOVING = 1   # cycle active, including dwell and gripper operations
+LIGHT_STOPPED = 2  # flashing red
+LIGHT_PAUSED = 3   # flashing green
+
+# STOP requested; cleared by PAUSE / RESUME or START. The loop waits on it.
 hmi_stopped = threading.Event()
 
 # Set by START while stopped: the waiting loop ends, a new one starts.
@@ -160,6 +198,10 @@ def wait_while_stopped(label):
 def set_gripper(arm, position, label, wait):
     """Move the gripper; after an HMI STOP, redo it on PAUSE."""
     while True:
+        if cancel_loop.is_set():
+            return False
+        if hmi_stopped.is_set() and not wait_while_stopped(label):
+            return False
         print_message("{}: gripper to {}".format(label, position))
         # wait_motion=False: move_to has already waited for the arm.
         code = arm.set_gripper_position(
@@ -193,6 +235,10 @@ def hmi_gripper(arm, position, label, button_index):
 def move_to(arm, pose, label):
     """Move in a straight line to pose; after an HMI STOP, redo on PAUSE."""
     while True:
+        if cancel_loop.is_set():
+            return False
+        if hmi_stopped.is_set() and not wait_while_stopped(label):
+            return False
         print_message("{}: moving to {}".format(label, pose))
         code = arm.set_position(
             *pose, speed=LINEAR_SPEED_MM_S, mvacc=LINEAR_ACCELERATION_MM_S2,
@@ -292,21 +338,32 @@ def start_loop(arm, old_loop_thread, size):
 def stop_arm(arm):
     """HMI rb_reset: stop the arm; PAUSE continues, START restarts."""
     hmi_stopped.set()  # before set_state, so the failed move sees it
-    code = arm.set_state(4)  # stop: decelerate, drop queued moves
+    code = arm.set_state(4)  # request controller STOP
+    if code != 0:
+        arm.write_single_holding_register(REPLY_REGISTER, REPLY_ERROR)
+        print_message("STOP command failed, code={}".format(code))
+        return
+
     arm.write_single_holding_register(STATUS_REGISTER, PAUSED)
     arm.write_single_holding_register(REPLY_REGISTER, STOP + 1)
-    print_message("STOP: arm stopped, code={}. PAUSE continues, START "
-                  "restarts.".format(code))
+    print_message("STOP command accepted. Waiting for controller feedback.")
 
 
 def pause_or_resume(arm):
     """HMI rb_pause: continue after STOP, resume if paused, else pause."""
     if hmi_stopped.is_set():
-        arm.motion_enable(True)
-        arm.set_mode(0)
-        code = arm.set_state(0)  # ready to move again
-        time.sleep(1)  # settle before the redone move, as at startup
-        hmi_stopped.clear()  # the loop redoes the interrupted step
+        if arm.state != 4:
+            print_message("RESUME blocked: controller STOP not confirmed.")
+            arm.write_single_holding_register(REPLY_REGISTER, REPLY_ERROR)
+            return
+        code = arm.motion_enable(True)
+        if code == 0:
+            code = arm.set_mode(0)
+        if code == 0:
+            code = arm.set_state(0)  # ready to move again
+        if code == 0:
+            time.sleep(1)  # settle before the redone move, as at startup
+            hmi_stopped.clear()  # the loop redoes the interrupted step
         status = RUNNING
         message = "continue after STOP"
     elif arm.state == 3:
@@ -318,9 +375,59 @@ def pause_or_resume(arm):
         status = PAUSED
         message = "pause"
 
+    if code != 0:
+        arm.write_single_holding_register(REPLY_REGISTER, REPLY_ERROR)
+        print_message("PAUSE/RESUME command failed, code={}".format(code))
+        return
+
     arm.write_single_holding_register(STATUS_REGISTER, status)
     arm.write_single_holding_register(REPLY_REGISTER, PAUSE_RESUME + 1)
     print_message("PAUSE: {}, code={}".format(message, code))
+
+
+def publish_panel_status(arm, heartbeat, running, stopped, controller_state):
+    """Publish HR 272..274 in one FC16 call. Never issue a motion command.
+
+    A live cycle thread is the application-level run indication. Report a
+    controller pause and suppress green on STOP, mode change or decel stop.
+    The HMI gives the error word priority over a fresh cycle indication.
+    """
+    if stopped and controller_state != 4:
+        # A STOP was requested, but the controller has not reported STOP.
+        light = LIGHT_UNKNOWN
+    elif not running or stopped or controller_state in (4, 5, 6):
+        light = LIGHT_STOPPED
+    elif controller_state == 3:
+        light = LIGHT_PAUSED
+    elif controller_state in (1, 2):
+        light = LIGHT_MOVING
+    else:
+        light = LIGHT_UNKNOWN
+
+    next_heartbeat = (heartbeat + 1) & 0x7FFF
+    try:
+        result = arm.write_multiple_holding_registers(
+            HEARTBEAT_REGISTER, [next_heartbeat, light, arm.error_code]
+        )
+        if next_heartbeat % 20 == 0:
+            print_message(
+                "LED DEBUG | HB={} | Light={} | Error={} | "
+                "ArmState={} | Running={} | Stopped={} | Write={}"
+                .format(
+                    next_heartbeat,
+                    light,
+                    arm.error_code,
+                    controller_state,
+                    running,
+                    stopped,
+                    result
+                )
+        )
+    except OSError as exc:
+        # A TCP timeout can leave the result unknown. Never skip processing
+        # an already-read button solely because the lamp update failed.
+        result = "I/O error: {}".format(exc)
+    return (next_heartbeat if result == 0 else heartbeat), result
 
 
 def main():
@@ -332,10 +439,23 @@ def main():
         )
     )
     print_message(
-        "writing: arm and gripper commands, reply register {}, status "
-        "register {}".format(REPLY_REGISTER, STATUS_REGISTER)
+        "writing: arm and gripper commands, registers {} reply, {} status, "
+        "{} heartbeat, {} light, {} error".format(
+            REPLY_REGISTER, STATUS_REGISTER, HEARTBEAT_REGISTER,
+            LIGHT_REGISTER, ERROR_REGISTER,
+        )
     )
 
+    if not callable(getattr(XArmAPI, "write_multiple_holding_registers", None)):
+        raise RuntimeError("Installed xArm SDK lacks write_multiple_holding_registers")
+    if (LIGHT_REGISTER, ERROR_REGISTER) != (HEARTBEAT_REGISTER + 1,
+                                            HEARTBEAT_REGISTER + 2):
+        raise ValueError("Panel registers must be consecutive: heartbeat, light, error")
+    button_regs = set(range(FIRST_BUTTON_REGISTER, FIRST_BUTTON_REGISTER + BUTTON_COUNT))
+    used_regs = button_regs | {STATUS_REGISTER, REPLY_REGISTER}
+    if not 256 <= HEARTBEAT_REGISTER <= 509 or used_regs.intersection(
+            {HEARTBEAT_REGISTER, LIGHT_REGISTER, ERROR_REGISTER}):
+        raise ValueError("Select unused panel registers in HR 256..511")
     arm = XArmAPI(ROBOT_IP, baud_checkset=False)
     time.sleep(0.5)
 
@@ -365,6 +485,8 @@ def main():
     loop_thread = None
     selected_size = DEFAULT_SIZE  # set by the size buttons
     loop_size = DEFAULT_SIZE      # size the current loop runs
+    heartbeat = 0
+    last_panel_result = 0
     previous_values = [0] * BUTTON_COUNT
     while arm.connected:
         # code 129-144 = Modbus exception (code - 128).
@@ -380,23 +502,43 @@ def main():
             print_message("HMI buttons 256-264: {}".format(values))
 
         running = loop_thread is not None and loop_thread.is_alive()
-        stopped = running and hmi_stopped.is_set()
-        paused = running and not stopped and arm.state == 3
+        stopped = hmi_stopped.is_set()
+        controller_state = arm.state
+        paused = running and not stopped and controller_state == 3
         moving = running and not stopped and not paused
         size = pressed_size(values, previous_values)
 
-        # One button per read.
-        if was_pressed(values, previous_values, START):
+        # Publish before handling a button, as in the original. A changed
+        # command state is reported on the next successful poll. A lamp
+        # write error does not bypass handling an already-read STOP.
+        heartbeat, panel_result = publish_panel_status(
+            arm, heartbeat, running, stopped, controller_state
+        )
+        if panel_result != last_panel_result:
+            if panel_result != 0:
+                print_message("Panel HR 272-274 write failed, code={}. "
+                              "Retrying on next poll.".format(panel_result))
+            else:
+                print_message("Panel HR 272-274 writes recovered.")
+            last_panel_result = panel_result
+
+        # STOP has priority. While STOP is held, discard other button
+        # requests. Retry while the controller has not reported STOP.
+        if values[STOP] != 0:
+            if was_pressed(values, previous_values, STOP) or (
+                stopped and controller_state != 4
+            ):
+                stop_arm(arm)
+        elif stopped and controller_state != 4:
+            # Do not permit START, resume or gripper commands before
+            # controller STOP feedback. Press STOP again to retry.
+            pass
+        elif was_pressed(values, previous_values, START):
             if moving or paused:
                 print_message("START: already running, ignored.")
             else:
                 loop_size = selected_size
                 loop_thread = start_loop(arm, loop_thread, loop_size)
-        elif was_pressed(values, previous_values, STOP):
-            if moving or paused:
-                stop_arm(arm)
-            else:
-                print_message("STOP: not moving, ignored.")
         elif was_pressed(values, previous_values, PAUSE_RESUME):
             if not running:
                 print_message("PAUSE: not running, ignored.")
