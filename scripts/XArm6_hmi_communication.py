@@ -39,6 +39,9 @@ Buttons:
     - XSMALL / SMALL / MEDIUM / LARGE: stopped or not running -> select
       the size; START then runs it from the start waypoint. Moving or
       paused -> nothing.
+    - HOME (RobotHome): stopped or not running -> drop the stopped cycle,
+      move HOME_LIFT_MM above PICK_POSE, then open the gripper; START
+      then loops from the start waypoint. Moving or paused -> nothing.
 
 HMI lights (MAPware template):
     - With the companion MAPware logic, the default display tracks the cycle.
@@ -49,24 +52,24 @@ HMI lights (MAPware template):
       the OS cannot report PAUSE. A heartbeat does not prove actual motion.
 
 Inputs:
-    - Holding registers 256-264 on the xArm 6 controller, written by the
+    - Holding registers 256-265 on the xArm 6 controller, written by the
       HMI (192.168.1.10, Modbus TCP master): 256 START, 257 PAUSE
       (rb_pause, used as PAUSE / RESUME), 258 RESET (rb_reset, used as
       STOP), 259 GRIPPER OPEN, 260 GRIPPER CLOSE, 261 SMALL, 262 XSMALL,
-      263 MEDIUM, 264 LARGE.
+      263 MEDIUM, 264 LARGE, 265 HOME (RobotHome).
     - PICK_POSE, PLACE_POSE and the lift of each size (User Settings).
 
 Outputs:
     - Arm moves and gripper commands.
-    - Reply register 270: button number (1-9) after handling it, 10 if a
-      pick and place failed.
+    - Reply register 270: button number (1-9) after handling it, 11 after
+      HOME, 10 if a command or a pick and place failed.
     - Status register 271: 1 (RUNNING) during the loop, 2 after an
       accepted STOP or PAUSE command, else 0. Actual lamp states use
       controller feedback in register 273.
     - Heartbeat register 272: counter 0-32767, then 0. Advance after a
       successful publish. On write errors, retry a full update on the next poll.
     - Light register 273: 1 cycle active, 2 stopped/idle, 3 paused,
-      0 unknown state or unconfirmed STOP request.
+      4 going home, 0 unknown state or unconfirmed STOP request.
     - Error register 274: robot error code, 0 if none.
     - Button register values printed in the Studio log when they change.
 
@@ -92,6 +95,7 @@ ROBOT_IP = "192.168.1.200"  # TODO xArm 6 IP; HMI Robot node must point here
 # the arm in Studio and copy the values.
 PICK_POSE = [330, 0, 290, 180.0, 0.0, 0.0]  # TODO initial pose and grasp
 PLACE_POSE = [150, 200, 290, 180.0, 0.0, 0.0]  # TODO release pose
+HOME_LIFT_MM = 100  # TODO RobotHome height above PICK_POSE [mm], 0-300
 
 LINEAR_SPEED_MM_S = 200           # TODO tool speed [mm/s], 1-1000
 LINEAR_ACCELERATION_MM_S2 = 2000  # TODO tool accel [mm/s^2], 1-50000
@@ -113,8 +117,8 @@ GRIPPER_MASS_KG = 0.82                  # TODO tool payload [kg]
 GRIPPER_CENTER_OF_MASS_MM = [0, 0, 48]  # TODO payload CoM [mm], tool frame
 
 # ---- 5. HMI registers (must match the HMI, see maddy_robot_control.py) --
-FIRST_BUTTON_REGISTER = 256  # TODO START button; buttons are 256-264
-BUTTON_COUNT = 9             # TODO START, PAUSE, RESET, OPEN, CLOSE, sizes
+FIRST_BUTTON_REGISTER = 256  # TODO START button; buttons are 256-265
+BUTTON_COUNT = 10            # TODO START to HOME, see the list below
 REPLY_REGISTER = 270         # TODO last handled button, read by the HMI
 STATUS_REGISTER = 271        # 0 idle, 1 running, 2 paused OR stopped
 HEARTBEAT_REGISTER = 272     # counter for a successfully written panel block
@@ -135,6 +139,7 @@ SMALL = 5          # register 261, HMI tag rb_pegsmall
 XSMALL = 6         # register 262, HMI tag rb_pegxsmall
 MEDIUM = 7         # register 263, HMI tag rb_pegmedium
 LARGE = 8          # register 264, HMI tag rb_peglarge
+HOME = 9           # register 265, HMI tag RobotHome
 
 # Name and lift of each size button.
 SIZE_NAMES = {XSMALL: "XSMALL", SMALL: "SMALL", MEDIUM: "MEDIUM",
@@ -147,18 +152,23 @@ IDLE = 0
 RUNNING = 1
 PAUSED = 2
 REPLY_ERROR = 10
+REPLY_HOME = 11  # not HOME + 1, which would be REPLY_ERROR
 
 # Values of LIGHT_REGISTER. See the accompanying HMI template.
 LIGHT_UNKNOWN = 0  # unexpected state or unconfirmed STOP request
 LIGHT_MOVING = 1   # cycle active, including dwell and gripper operations
 LIGHT_STOPPED = 2  # flashing red
 LIGHT_PAUSED = 3   # flashing green
+LIGHT_HOMING = 4   # moving to the RobotHome pose
 
 # STOP requested; cleared by PAUSE / RESUME or START. The loop waits on it.
 hmi_stopped = threading.Event()
 
 # Set by START while stopped: the waiting loop ends, a new one starts.
 cancel_loop = threading.Event()
+
+# Set while the RobotHome move runs (light register reports 4).
+homing = threading.Event()
 
 # Error codes 19 and 28: end module (gripper RS485) comm glitch.
 RECOVERABLE_ERROR_CODES = (19, 28)
@@ -313,8 +323,8 @@ def run_loop(arm, lift_mm):
     arm.write_single_holding_register(STATUS_REGISTER, IDLE)
 
 
-def start_loop(arm, old_loop_thread, size):
-    """HMI rb_start: drop a stopped loop, re-enable, loop with size."""
+def prepare_arm(arm, old_loop_thread):
+    """Drop a stopped loop or home move, clear STOP, make the arm ready."""
     if old_loop_thread is not None and old_loop_thread.is_alive():
         cancel_loop.set()
         old_loop_thread.join()  # it leaves wait_while_stopped
@@ -324,6 +334,45 @@ def start_loop(arm, old_loop_thread, size):
     arm.set_mode(0)
     arm.set_state(0)  # ready to move, also after a STOP
     time.sleep(1)  # settle before the first move, as at startup
+
+
+def run_home(arm, home_pose):
+    """Move to home_pose, open the gripper. STOP / PAUSE / START as in loop."""
+    arm.write_single_holding_register(STATUS_REGISTER, RUNNING)
+    home_ok = move_to(arm, home_pose, "home")
+    if home_ok:
+        home_ok = set_gripper(arm, GRIPPER_OPEN_POSITION, "home", wait=True)
+    if home_ok:
+        print_message("HOME: done, gripper open. START runs the loop.")
+    elif cancel_loop.is_set():
+        print_message("HOME: dropped, restarting.")
+        homing.clear()
+        return  # the new loop writes the status
+    else:
+        arm.write_single_holding_register(REPLY_REGISTER, REPLY_ERROR)
+        print_message("HOME: move or gripper failed.")
+    arm.write_single_holding_register(STATUS_REGISTER, IDLE)
+    homing.clear()
+
+
+def start_home(arm, old_loop_thread):
+    """HMI RobotHome: drop a stopped loop, go home, open the gripper."""
+    prepare_arm(arm, old_loop_thread)
+    home_pose = list(PICK_POSE)
+    home_pose[2] = PICK_POSE[2] + HOME_LIFT_MM
+    arm.write_single_holding_register(REPLY_REGISTER, REPLY_HOME)
+    print_message("HOME: moving to {}.".format(home_pose))
+
+    homing.set()  # before the thread starts, so the light never shows 1
+    home_thread = threading.Thread(target=run_home, args=(arm, home_pose),
+                                   daemon=True)
+    home_thread.start()
+    return home_thread
+
+
+def start_loop(arm, old_loop_thread, size):
+    """HMI rb_start: drop a stopped loop, re-enable, loop with size."""
+    prepare_arm(arm, old_loop_thread)
     arm.write_single_holding_register(REPLY_REGISTER, START + 1)
     lift_mm = SIZE_LIFTS_MM[size]
     print_message("START: {}, lift {} mm. Going to the start waypoint, "
@@ -399,6 +448,8 @@ def publish_panel_status(arm, heartbeat, running, stopped, controller_state):
         light = LIGHT_STOPPED
     elif controller_state == 3:
         light = LIGHT_PAUSED
+    elif controller_state in (1, 2) and homing.is_set():
+        light = LIGHT_HOMING
     elif controller_state in (1, 2):
         light = LIGHT_MOVING
     else:
@@ -499,7 +550,7 @@ def main():
             continue
 
         if values != previous_values:
-            print_message("HMI buttons 256-264: {}".format(values))
+            print_message("HMI buttons 256-265: {}".format(values))
 
         running = loop_thread is not None and loop_thread.is_alive()
         stopped = hmi_stopped.is_set()
@@ -568,6 +619,11 @@ def main():
                 arm.write_single_holding_register(REPLY_REGISTER, size + 1)
                 print_message("{}: selected, lift {} mm. Press START."
                               .format(SIZE_NAMES[size], SIZE_LIFTS_MM[size]))
+        elif was_pressed(values, previous_values, HOME):
+            if moving or paused:
+                print_message("HOME: robot not stopped, ignored.")
+            else:
+                loop_thread = start_home(arm, loop_thread)
 
         previous_values = values
         time.sleep(REGISTER_READ_INTERVAL_S)
