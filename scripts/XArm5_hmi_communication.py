@@ -14,10 +14,12 @@ The controller SDK must provide write_multiple_holding_registers(addr, regs).
 See the companion MAPware template for the HMI display logic and setup.
 
 Reads the HMI button registers on the xArm 5 controller. START goes to
-the start waypoint above PICK_POSE, opens the gripper and goes down to
-PICK_POSE, then repeats pick and place in a loop: grasp, lift, move
-above PLACE_POSE, lower to it, release, and go back to PICK_POSE. The
-needle size buttons set how far it lifts and lowers (XSMALL to LARGE).
+the pick-up waypoint of the selected size, opens the gripper and goes
+down to PICK_LOW_POSE, then repeats pick and place in a loop: grasp,
+lift to the pick-up waypoint, move to the drop waypoint, open the
+gripper to GRIPPER_RELEASE_POSITION, go back to the pick-up waypoint and
+down to PICK_LOW_POSE. The needle size buttons select the waypoint
+heights (XSMALL to LARGE).
 The HMI PAUSE tag pauses / resumes the arm, the RESET tag stops it.
 GRIPPER OPEN / CLOSE work only while the arm is not moving. Registers
 272-274 drive the HMI lights. Same register map as
@@ -40,7 +42,7 @@ Buttons:
       the size; START then runs it from the start waypoint. Moving or
       paused -> nothing.
     - HOME (RobotHome): stopped or not running -> drop the stopped cycle,
-      move HOME_LIFT_MM above PICK_POSE, then open the gripper; START
+      move HOME_LIFT_MM above PICK_LOW_POSE, then open the gripper; START
       then loops from the start waypoint. Moving or paused -> nothing.
 
 HMI lights (MAPware template):
@@ -57,7 +59,8 @@ Inputs:
       (rb_pause, used as PAUSE / RESUME), 258 RESET (rb_reset, used as
       STOP), 259 GRIPPER OPEN, 260 GRIPPER CLOSE, 261 SMALL, 262 XSMALL,
       263 MEDIUM, 264 LARGE, 265 HOME (RobotHome).
-    - PICK_POSE, PLACE_POSE and the lift of each size (User Settings).
+    - PICK_LOW_POSE and the pick-up and drop waypoints of each size
+      (User Settings).
 
 Outputs:
     - Arm moves and gripper commands.
@@ -92,26 +95,30 @@ ROBOT_IP = "192.168.1.229"  # TODO xArm 5 IP; HMI Robot node must point here
 
 # ---- 2. Pick and place (START button) ----
 # Poses [x, y, z, roll, pitch, yaw] in mm and deg, robot base frame. Jog
-# the arm in Studio and copy the values. xArm 5: roll must be 180 and
+# the arm in Studio and copy the values. xArm 5: roll must be +-180 and
 # pitch 0 (tool pointing down); only x, y, z and yaw are free.
-PICK_POSE = [330, 0, 290, 180.0, 0.0, 0.0]  # TODO teach on the xArm 5
-PLACE_POSE = [150, 200, 290, 180.0, 0.0, 0.0]  # TODO teach on the xArm 5
-HOME_LIFT_MM = 100  # TODO RobotHome height above PICK_POSE [mm], 0-300
+PICK_LOW_POSE = [291, -280, 248, -180.0, 0.0, 0.0]  # TODO grasp, all sizes
+HOME_LIFT_MM = 100  # TODO RobotHome height above PICK_LOW_POSE [mm], 0-300
 
-LINEAR_SPEED_MM_S = 50           # TODO tool speed [mm/s], 1-1000
+LINEAR_SPEED_MM_S = 100           # TODO tool speed [mm/s], 1-1000
 LINEAR_ACCELERATION_MM_S2 = 1000  # TODO tool accel [mm/s^2], 1-50000
 
 # ---- 3. Needle sizes (HMI buttons 261-264) ----
-# Lift above PICK_POSE, and lower to PLACE_POSE, for each size.
-XSMALL_LIFT_MM = 50   # TODO XSMALL lift and lower [mm], 0-300
-SMALL_LIFT_MM = 100   # TODO SMALL lift and lower [mm], 0-300
-MEDIUM_LIFT_MM = 150  # TODO MEDIUM lift and lower [mm], 0-300
-LARGE_LIFT_MM = 200   # TODO LARGE lift and lower [mm], 0-300
+# Pick-up waypoint (above PICK_LOW_POSE) and drop waypoint of each size.
+LARGE_PICK_UP_POSE = [291, -280, 386, -180.0, 0.0, 0.0]   # TODO
+LARGE_DROP_POSE = [380, -280, 386, -180.0, 0.0, 0.0]      # TODO
+MEDIUM_PICK_UP_POSE = [291, -280, 330, -180.0, 0.0, 0.0]  # TODO
+MEDIUM_DROP_POSE = [380, -280, 330, -180.0, 0.0, 0.0]     # TODO
+SMALL_PICK_UP_POSE = [291, -280, 320, -180.0, 0.0, 0.0]   # TODO
+SMALL_DROP_POSE = [380, -280, 320, -180.0, 0.0, 0.0]      # TODO
+XSMALL_PICK_UP_POSE = [291, -280, 310, -180.0, 0.0, 0.0]  # TODO
+XSMALL_DROP_POSE = [380, -280, 310, -180.0, 0.0, 0.0]     # TODO
 # Size used until a size button is pressed.
 DEFAULT_SIZE = 5  # TODO 5 SMALL, 6 XSMALL, 7 MEDIUM, 8 LARGE
 
 # ---- 4. Gripper ----
 GRIPPER_OPEN_POSITION = 400  # TODO device units, -10 (tight) to 850 (open)
+GRIPPER_RELEASE_POSITION = 255  # TODO drop opening, 30 % of 850, -10 to 850
 GRIPPER_CLOSED_POSITION = 0  # TODO device units, -10 to 850
 GRIPPER_SPEED = 4000         # TODO device units, 0 to 5000
 GRIPPER_MASS_KG = 0.82                  # TODO tool payload [kg]
@@ -142,11 +149,13 @@ MEDIUM = 7         # register 263, HMI tag rb_pegmedium
 LARGE = 8          # register 264, HMI tag rb_peglarge
 HOME = 9           # register 265, HMI tag RobotHome
 
-# Name and lift of each size button.
+# Name and waypoints of each size button.
 SIZE_NAMES = {XSMALL: "XSMALL", SMALL: "SMALL", MEDIUM: "MEDIUM",
               LARGE: "LARGE"}
-SIZE_LIFTS_MM = {XSMALL: XSMALL_LIFT_MM, SMALL: SMALL_LIFT_MM,
-                 MEDIUM: MEDIUM_LIFT_MM, LARGE: LARGE_LIFT_MM}
+SIZE_PICK_UP_POSES = {XSMALL: XSMALL_PICK_UP_POSE, SMALL: SMALL_PICK_UP_POSE,
+                      MEDIUM: MEDIUM_PICK_UP_POSE, LARGE: LARGE_PICK_UP_POSE}
+SIZE_DROP_POSES = {XSMALL: XSMALL_DROP_POSE, SMALL: SMALL_DROP_POSE,
+                   MEDIUM: MEDIUM_DROP_POSE, LARGE: LARGE_DROP_POSE}
 
 # Values of STATUS_REGISTER and REPLY_REGISTER.
 IDLE = 0
@@ -268,48 +277,41 @@ def move_to(arm, pose, label):
             return False
 
 
-def go_to_start(arm, pick_above_pose):
-    """Start waypoint above PICK_POSE, open, down to PICK_POSE."""
-    if not move_to(arm, pick_above_pose, "start waypoint"):
+def go_to_start(arm, pick_up_pose):
+    """Pick-up waypoint, open, down to PICK_LOW_POSE."""
+    if not move_to(arm, pick_up_pose, "start waypoint"):
         return False
     if not set_gripper(arm, GRIPPER_OPEN_POSITION, "open", wait=True):
         return False
-    return move_to(arm, PICK_POSE, "pick")
+    return move_to(arm, PICK_LOW_POSE, "pick low")
 
 
-def pick_and_place(arm, pick_above_pose, place_above_pose):
-    """One cycle from PICK_POSE (gripper open) back to PICK_POSE."""
+def pick_and_place(arm, pick_up_pose, drop_pose):
+    """One cycle from PICK_LOW_POSE (gripper open) back to PICK_LOW_POSE."""
     if not set_gripper(arm, GRIPPER_CLOSED_POSITION, "grasp", wait=True):
         return False
-    if not move_to(arm, pick_above_pose, "lift"):
+    if not move_to(arm, pick_up_pose, "pick up"):
         return False
-    if not move_to(arm, place_above_pose, "above place"):
+    if not move_to(arm, drop_pose, "drop"):
         return False
-    if not move_to(arm, PLACE_POSE, "place"):
+    if not set_gripper(arm, GRIPPER_RELEASE_POSITION, "release", wait=True):
         return False
-    if not set_gripper(arm, GRIPPER_OPEN_POSITION, "release", wait=True):
+    if not move_to(arm, pick_up_pose, "back to pick up"):
         return False
-    if not move_to(arm, place_above_pose, "retreat"):
-        return False
-    if not move_to(arm, pick_above_pose, "back above pick"):
-        return False
-    return move_to(arm, PICK_POSE, "back to pick")
+    return move_to(arm, PICK_LOW_POSE, "back to pick low")
 
 
-def run_loop(arm, lift_mm):
-    """Go to the start, then loop pick and place lifting lift_mm [mm]."""
-    # Same x, y and orientation, only z raised.
-    pick_above_pose = list(PICK_POSE)  # also the start waypoint
-    pick_above_pose[2] = PICK_POSE[2] + lift_mm
-    place_above_pose = list(PLACE_POSE)
-    place_above_pose[2] = PLACE_POSE[2] + lift_mm
+def run_loop(arm, size):
+    """Go to the start, then loop pick and place with the size waypoints."""
+    pick_up_pose = SIZE_PICK_UP_POSES[size]  # also the start waypoint
+    drop_pose = SIZE_DROP_POSES[size]
 
     arm.write_single_holding_register(STATUS_REGISTER, RUNNING)
-    loop_ok = go_to_start(arm, pick_above_pose)
+    loop_ok = go_to_start(arm, pick_up_pose)
 
     cycle_count = 0
     while loop_ok:
-        loop_ok = pick_and_place(arm, pick_above_pose, place_above_pose)
+        loop_ok = pick_and_place(arm, pick_up_pose, drop_pose)
         if loop_ok:
             cycle_count += 1
             print_message("START: cycle {} done.".format(cycle_count))
@@ -359,8 +361,8 @@ def run_home(arm, home_pose):
 def start_home(arm, old_loop_thread):
     """HMI RobotHome: drop a stopped loop, go home, open the gripper."""
     prepare_arm(arm, old_loop_thread)
-    home_pose = list(PICK_POSE)
-    home_pose[2] = PICK_POSE[2] + HOME_LIFT_MM
+    home_pose = list(PICK_LOW_POSE)
+    home_pose[2] = PICK_LOW_POSE[2] + HOME_LIFT_MM
     arm.write_single_holding_register(REPLY_REGISTER, REPLY_HOME)
     print_message("HOME: moving to {}.".format(home_pose))
 
@@ -375,11 +377,11 @@ def start_loop(arm, old_loop_thread, size):
     """HMI rb_start: drop a stopped loop, re-enable, loop with size."""
     prepare_arm(arm, old_loop_thread)
     arm.write_single_holding_register(REPLY_REGISTER, START + 1)
-    lift_mm = SIZE_LIFTS_MM[size]
-    print_message("START: {}, lift {} mm. Going to the start waypoint, "
-                  "then looping.".format(SIZE_NAMES[size], lift_mm))
+    print_message("START: {}, pick up z {} mm. Going to the start "
+                  "waypoint, then looping."
+                  .format(SIZE_NAMES[size], SIZE_PICK_UP_POSES[size][2]))
 
-    loop_thread = threading.Thread(target=run_loop, args=(arm, lift_mm),
+    loop_thread = threading.Thread(target=run_loop, args=(arm, size),
                                    daemon=True)
     loop_thread.start()
     return loop_thread
@@ -618,8 +620,9 @@ def main():
             else:
                 selected_size = size
                 arm.write_single_holding_register(REPLY_REGISTER, size + 1)
-                print_message("{}: selected, lift {} mm. Press START."
-                              .format(SIZE_NAMES[size], SIZE_LIFTS_MM[size]))
+                print_message("{}: selected, pick up z {} mm. Press START."
+                              .format(SIZE_NAMES[size],
+                                      SIZE_PICK_UP_POSES[size][2]))
         elif was_pressed(values, previous_values, HOME):
             if moving or paused:
                 print_message("HOME: robot not stopped, ignored.")
