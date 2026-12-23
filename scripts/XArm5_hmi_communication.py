@@ -42,7 +42,7 @@ Buttons:
       the size; START then runs it from the start waypoint. Moving or
       paused -> nothing.
     - HOME (RobotHome): stopped or not running -> drop the stopped cycle,
-      move HOME_LIFT_MM above PICK_LOW_POSE, then open the gripper; START
+      move to HOME_POSE, then open the gripper; START
       then loops from the start waypoint. Moving or paused -> nothing.
 
 HMI lights (MAPware template):
@@ -98,7 +98,7 @@ ROBOT_IP = "192.168.1.229"  # TODO xArm 5 IP; HMI Robot node must point here
 # the arm in Studio and copy the values. xArm 5: roll must be +-180 and
 # pitch 0 (tool pointing down); only x, y, z and yaw are free.
 PICK_LOW_POSE = [291, -280, 248, -180.0, 0.0, 0.0]  # TODO grasp, all sizes
-HOME_LIFT_MM = 100  # TODO RobotHome height above PICK_LOW_POSE [mm], 0-300
+HOME_POSE = [80, -280, 570, -180.0, 0.0, 0.0]  # TODO RobotHome pose
 
 LINEAR_SPEED_MM_S = 100           # TODO tool speed [mm/s], 1-1000
 LINEAR_ACCELERATION_MM_S2 = 1000  # TODO tool accel [mm/s^2], 1-50000
@@ -361,8 +361,7 @@ def run_home(arm, home_pose):
 def start_home(arm, old_loop_thread):
     """HMI RobotHome: drop a stopped loop, go home, open the gripper."""
     prepare_arm(arm, old_loop_thread)
-    home_pose = list(PICK_LOW_POSE)
-    home_pose[2] = PICK_LOW_POSE[2] + HOME_LIFT_MM
+    home_pose = HOME_POSE
     arm.write_single_holding_register(REPLY_REGISTER, REPLY_HOME)
     print_message("HOME: moving to {}.".format(home_pose))
 
